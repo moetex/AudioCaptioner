@@ -1,0 +1,10 @@
+name: AudioCaptioner
+channels:
+  - defaults
+dependencies:
+  - python=3.13
+  - transformers
+  - pandas
+  - torch
+  - torchaudio
+  - datasets
