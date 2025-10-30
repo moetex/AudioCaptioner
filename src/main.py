@@ -1,3 +1,6 @@
+import os.path
+import sys
+
 import torch
 from torch.nn import functional
 import torchaudio
@@ -76,7 +79,7 @@ def preprocess_dataset(dataset, tokenizer, mel_transform, device):
 
 
 def train(model, dataloader, criterion, optimizer, device):
-    epochs = 20
+    epochs = 50
     for epoch in range(epochs):
         model.train()
         total_loss = 0
@@ -105,13 +108,51 @@ def create_model(device, tokenizer):
     decoder = TextDecoder(vocab_size=VOCAB_SIZE, embed_dim=256, num_heads=4, num_layers=3)
     model = AudioCaptionTransformer(encoder, decoder).to(device)
     criterion = nn.CrossEntropyLoss(ignore_index=tokenizer.pad_token_id)
-    optimizer = optim.Adam(model.parameters(), lr=1e-4)
+    optimizer = optim.Adam(model.parameters(), lr=1e-5)
     return model, criterion, optimizer
+
+def generate_caption(audio_path, device, mel_transform, model, tokenizer):
+    waveform, sr = torchaudio.load(audio_path)
+    if waveform.shape[0] > 1:
+        waveform = torch.mean(waveform, dim=0, keepdim=True)
+
+    waveform = waveform.to(device)
+    if sr != 16000:
+        resampler = torchaudio.transforms.Resample(sr, 16000).to(device)
+        waveform = resampler(waveform)
+
+    spectrogram = mel_transform(waveform)
+    frames_count = spectrogram.shape[2]
+    if frames_count < 500:
+        pad_width = 500 - frames_count
+        spectrogram = functional.pad(spectrogram, (0, pad_width), 'constant', 0)
+    else:
+        spectrogram = spectrogram[:, :, :500]
+
+    spectrogram = spectrogram.unsqueeze(0)
+    model.eval()
+    generated_ids = [tokenizer.cls_token_id]
+
+    with torch.no_grad():
+        memory = model.encoder(spectrogram)
+        for _ in range(49):
+            input_ids = torch.tensor([generated_ids], dtype=torch.long).to(device)
+            decoder_output = model.decoder(target=input_ids, memory=memory)
+            next_token_logits = decoder_output[:, -1, :]
+            predicted_id = torch.argmax(next_token_logits, dim=-1).item()
+            generated_ids.append(predicted_id)
+
+            if predicted_id == tokenizer.sep_token_id:
+                break
+
+    caption = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    return caption
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
-    dataset = get_dataset()
+    model, criterion, optimizer = create_model(device, tokenizer)
+
     mel_transform = torchaudio.transforms.MelSpectrogram(
         sample_rate=16000,
         n_mels=2**7,
@@ -119,11 +160,19 @@ def main():
         hop_length=2**9
     ).to(device)
 
-    transformed_dataset = preprocess_dataset(dataset, tokenizer, mel_transform, device)
-    dataloader = DataLoader(transformed_dataset, batch_size=16, shuffle=True)
-    model, criterion, optimizer = create_model(device, tokenizer)
-    train(model, dataloader, criterion, optimizer, device)
+    model_path = "model.pth"
+    if not os.path.isfile(model_path):
+        dataset = get_dataset()
+        transformed_dataset = preprocess_dataset(dataset, tokenizer, mel_transform, device)
+        dataloader = DataLoader(transformed_dataset, batch_size=16, shuffle=True)
+        train(model, dataloader, criterion, optimizer, device)
+        torch.save(model.state_dict(), model_path)
+    else:
+        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
 
+    model.eval()
+    test_audio_path = sys.argv[1]
+    print(generate_caption(test_audio_path, device, mel_transform, model, tokenizer))
 
 if __name__ == "__main__":
     main()
